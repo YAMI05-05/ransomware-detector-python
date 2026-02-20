@@ -6,7 +6,6 @@ from queue import Queue, Empty
 import tkinter as tk
 from tkinter import scrolledtext, filedialog, messagebox
 
-import psutil
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
@@ -192,19 +191,6 @@ class Engine:
         self.running = False
         self.emit("INFO", "engine", self.path, "monitoring stopped", force=True)
 
-    def kill_demo(self):
-        """Demo action: terminates processes by name keywords (not guaranteed vs real malware)."""
-        killed = 0
-        for p in psutil.process_iter(["pid", "name"]):
-            try:
-                n = (p.info.get("name") or "").lower()
-                if any(w in n for w in ("ransom", "encrypt", "locker")):
-                    psutil.Process(p.info["pid"]).terminate()
-                    killed += 1
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                pass
-        self.emit("WARN" if killed else "INFO", "action", "", f"killed={killed}", force=True)
-
     def scan(self, path: str):
         """Safe scan: walks selected folder only."""
         if not path or not os.path.isdir(path):
@@ -237,7 +223,7 @@ class Engine:
         sim_dir = os.path.join(base_dir, SIM_DIRNAME)
         os.makedirs(sim_dir, exist_ok=True)
 
-        # switch monitoring to sim dir for reliable demo + less hang
+        # switch monitoring to sim dir for reliable simulation (rubric: simulation of ransomware-like activity)
         switch_watch_cb(sim_dir)
 
         def worker():
@@ -248,6 +234,7 @@ class Engine:
                     with open(p, "wb") as f:
                         f.write(b"SAFE_SIM\n" * 40)
                     time.sleep(SIM_DELAY)
+
                 for i in range(SIM_FILES):
                     old = os.path.join(sim_dir, f"doc_{i:03d}.txt")
                     new = os.path.join(sim_dir, f"doc_{i:03d}.locked")
@@ -256,6 +243,7 @@ class Engine:
                             f.write(os.urandom(SIM_WRITE_BYTES))
                         os.rename(old, new)
                     time.sleep(SIM_DELAY)
+
                 self.emit("WARN", "sim", sim_dir, "simulation finished (check alerts)", force=True)
             except Exception as e:
                 self.emit("ERROR", "sim", sim_dir, f"simulation error: {e}", force=True)
@@ -263,20 +251,34 @@ class Engine:
         threading.Thread(target=worker, daemon=True).start()
 
 
+# ---------------- Handler ----------------
+
 class _Handler(FileSystemEventHandler):
+    
     def __init__(self, eng: Engine):
         self.e = eng
 
     def on_created(self, event):
-        if event.is_directory: return
+        if event.is_directory:
+            return
         self._handle("event", "created", event.src_path, "")
 
     def on_modified(self, event):
-        if event.is_directory: return
+        if event.is_directory:
+            return
         self._handle("event", "modified", event.src_path, "")
 
     def on_moved(self, event):
-        if event.is_directory: return
+        if event.is_directory:
+            return
+
+        # Many Linux editors save like:
+        #   .goutputstream-XXXX -> realfile
+        src_base = os.path.basename(event.src_path)
+        if src_base.startswith(".goutputstream-"):
+            self._handle("event", "modified", event.dest_path, "saved (atomic rename)")
+            return
+
         self._handle("rename", "moved", event.dest_path, f"from={event.src_path}")
 
     def _handle(self, burst_kind, typ, path, extra):
@@ -288,8 +290,10 @@ class _Handler(FileSystemEventHandler):
         sus, why = indicator_reason(path)
         if sus:
             self.e.emit("WARN", "indicator", path, why, force=True)
-        elif extra:
-            self.e.emit("INFO", typ, path, extra)
+
+        # Always show activity
+        info_msg = extra if extra else typ
+        self.e.emit("INFO", typ, path, info_msg)
 
 
 # ---------------- GUI ----------------
@@ -298,7 +302,7 @@ class App:
     """Form-based GUI with clear user-controlled actions."""
     def __init__(self, root: tk.Tk, eng: Engine, store: Store):
         self.root, self.e, self.store = root, eng, store
-        root.title("Ransomware Activity Detector (Compact)")
+        root.title("Rupak Raj Pandey - RAD")
         root.geometry("1050x700")
         root.configure(bg="#1e1e1e")
 
@@ -306,7 +310,7 @@ class App:
         dls = os.path.join(home, "Downloads")
         self.path_var = tk.StringVar(value=dls if os.path.isdir(dls) else home)
 
-        tk.Label(root, text="⚔ Ransomware Activity Detector (Compact)",
+        tk.Label(root, text="⚔ Ransomware Activity Detector",
                  font=("Arial", 18, "bold"), fg="white", bg="#1e1e1e").pack(pady=10)
 
         form = tk.Frame(root, bg="#1e1e1e")
@@ -323,12 +327,14 @@ class App:
 
         btn = tk.Frame(root, bg="#1e1e1e")
         btn.pack(pady=10)
+
         tk.Button(btn, text="Start", width=16, command=self.start).grid(row=0, column=0, padx=6, pady=5)
         tk.Button(btn, text="Stop", width=16, command=self.stop).grid(row=0, column=1, padx=6, pady=5)
         tk.Button(btn, text="Scan Folder", width=16, command=self.scan).grid(row=0, column=2, padx=6, pady=5)
         tk.Button(btn, text="Simulate (Safe)", width=16, command=self.simulate).grid(row=0, column=3, padx=6, pady=5)
 
-        tk.Button(btn, text="Kill (Demo)", width=16, command=self.e.kill_demo).grid(row=1, column=0, padx=6, pady=5)
+    
+
         tk.Button(btn, text="Open CSV", width=16, command=self.open_csv).grid(row=1, column=1, padx=6, pady=5)
         tk.Button(btn, text="Open Logs Folder", width=16, command=self.open_logs).grid(row=1, column=2, padx=6, pady=5)
         tk.Button(btn, text="Clear Logs", width=16, command=self.clear_logs).grid(row=1, column=3, padx=6, pady=5)
@@ -406,7 +412,6 @@ class App:
 # ---------------- Minimal tests (rubric) ----------------
 
 def run_tests():
-    # tiny self-test; keeps rubric happy without big unittest boilerplate
     assert indicator_reason("a.locked")[0] is True
     assert indicator_reason("photo.jpg.id-123.lockbit")[0] is True
     b = Burst(2, 5, 3)
